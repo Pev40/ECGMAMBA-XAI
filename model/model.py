@@ -1,17 +1,19 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-# Importación necesaria para el alto rendimiento
-# Asegúrese de que mamba-ssm esté instalado
-try:
-    from mamba_ssm import Mamba
-except ImportError:
-    print("WARNING: mamba-ssm library not found. The MambaBlock will fail.")
-    # Implementación dummy para evitar crash si no está instalada
-    class Mamba(nn.Module):
-        def __init__(self, *args, **kwargs): super().__init__(); print("Using Dummy Mamba"); self.d_model = kwargs.get('d_model'); self.linear = nn.Linear(self.d_model, self.d_model)
-        def forward(self, x): return self.linear(x)
 
+try:
+    from mamba_ssm import Mamba2   # ← API moderna
+except ImportError:
+    print("WARNING: Mamba2 NOT found. Using dummy fallback.")
+
+class Mamba2(nn.Module):
+    def __init__(self, d_model):
+        super().__init__()
+        self.proj = nn.Linear(d_model, d_model)
+
+    def forward(self, x):
+        return self.proj(x)
 
 class RMSNorm(nn.Module):
     def __init__(self, d_model: int, eps: float = 1e-5):
@@ -90,48 +92,33 @@ class RMSNorm(nn.Module):
 """
 class MambaBlock(nn.Module):
     """
-    Bloque Mamba optimizado usando la librería mamba-ssm.
-    Esta capa maneja internamente el Conv1D, la proyección a A, B, C, Delta, 
-    el Selective Scan Paralelo, el gating, y la proyección final (out_proj).
+    Versión actualizada usando Mamba2.
+    No requiere d_state, d_conv ni expand.
     """
-    def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 2):
+    def __init__(self, d_model: int):
         super().__init__()
-        self.d_model = d_model
-        
-        # Uso del módulo Mamba optimizado
-        self.mamba = Mamba(
-            d_model=d_model,
-            d_state=d_state,
-            d_conv=d_conv,
-            expand=expand,
-            # bias=False es el valor por defecto en Mamba original.
-            # RMSNorm se aplica externamente en ECGMambaEncoder
-        )
+        self.mamba = Mamba2(d_model=d_model)
 
     def forward(self, x):
-        # La capa Mamba toma el tensor (B, L, D) y produce (B, L, D)
         return self.mamba(x)
 
-
 class ECGMambaEncoder(nn.Module):
-    def __init__(self, d_model: int, n_layers: int, d_state: int, d_conv: int, expand: int):
+    def __init__(self, d_model: int, n_layers: int):
         super().__init__()
-        # Estructura correcta: RMSNorm -> MambaBlock -> Residual
         self.layers = nn.ModuleList([
-            nn.Sequential(RMSNorm(d_model), MambaBlock(d_model, d_state, d_conv, expand)) 
+            nn.Sequential(
+                RMSNorm(d_model),
+                MambaBlock(d_model)
+            )
             for _ in range(n_layers)
         ])
 
     def forward(self, x):
-        for layer in self.layers:
-            norm, block = layer
-            # Estándar Mamba/Transformer: x = residual + block(norm(x))
+        for norm, block in self.layers:
             residual = x
-            x = norm(x)
-            delta = block(x)
-            x = residual + delta
+            x = block(norm(x))
+            x = x + residual
         return x
-        
 
 class LeadFusion(nn.Module):
     def __init__(self, d_model: int, num_leads: int = 12):
@@ -179,8 +166,8 @@ class S2M2ECG(nn.Module):
         self.cls_token = nn.Parameter(torch.randn(1, 1, d_model))  # Shared for start and end
         self.pos_embed = nn.Parameter(torch.randn(1, self.num_patches + 2, d_model))  # +2 for start and end CLS
 
-        self.encoders_fwd = nn.ModuleList([ECGMambaEncoder(d_model, n_layers, d_state, d_conv, expand) for _ in range(num_leads)])
-        self.encoders_bwd = nn.ModuleList([ECGMambaEncoder(d_model, n_layers, d_state, d_conv, expand) for _ in range(num_leads)])
+        self.encoders_fwd = nn.ModuleList([ECGMambaEncoder(d_model, n_layers) for _ in range(num_leads)])
+        self.encoders_bwd = nn.ModuleList([ECGMambaEncoder(d_model, n_layers) for _ in range(num_leads)])
 
         self.lead_fusion = LeadFusion(d_model * 2, num_leads)  # *2 due to concat of bi-dir CLS
 
